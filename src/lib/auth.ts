@@ -1,15 +1,12 @@
 import { cookies } from 'next/headers';
-import { eq } from 'drizzle-orm';
 import { createSupabaseServerClient, isSupabaseConfigured } from './supabase/server';
-import { getDb, isDatabaseConfigured } from '@/db';
-import { profiles } from '@/db/schema';
 import { DEMO_PROFILES, readDemoStore, persistDemoStore } from './demo-store';
 import type { UserProfile } from './types';
 
 export const DEMO_COOKIE_NAME = 'bizcraft_demo_role';
 
 export function isDemoMode(): boolean {
-  return !isSupabaseConfigured() || !isDatabaseConfigured();
+  return !isSupabaseConfigured();
 }
 
 function isAdminEmail(email: string): boolean {
@@ -30,11 +27,12 @@ export async function getCurrentUser(): Promise<UserProfile | null> {
     if (roleCookie === 'student') {
       return DEMO_PROFILES.student;
     }
-    // Check custom demo email login
     if (roleCookie && roleCookie.startsWith('custom:')) {
       const email = roleCookie.slice('custom:'.length);
       const store = readDemoStore();
-      let existing = store.profiles.find((p) => p.email.toLowerCase() === email.toLowerCase());
+      let existing = store.profiles.find(
+        (p) => p.email.toLowerCase() === email.toLowerCase()
+      );
       if (!existing) {
         existing = {
           id: crypto.randomUUID(),
@@ -61,42 +59,24 @@ export async function getCurrentUser(): Promise<UserProfile | null> {
 
   if (!user) return null;
 
-  const db = getDb();
-  const [existing] = await db
-    .select()
-    .from(profiles)
-    .where(eq(profiles.id, user.id))
-    .limit(1);
+  const { data: existing } = await supabase
+    .from('profiles')
+    .select('id, email, full_name, avatar_url, role, created_at')
+    .eq('id', user.id)
+    .maybeSingle();
 
   if (existing) {
-    // Auto-promote if email is in ADMIN_EMAILS
-    if (existing.role !== 'admin' && user.email && isAdminEmail(user.email)) {
-      await db
-        .update(profiles)
-        .set({ role: 'admin' })
-        .where(eq(profiles.id, user.id));
-      return {
-        id: existing.id,
-        email: existing.email,
-        fullName: existing.fullName,
-        avatarUrl: existing.avatarUrl,
-        role: 'admin',
-        createdAt: existing.createdAt.toISOString(),
-      };
-    }
-
     return {
-      id: existing.id,
-      email: existing.email,
-      fullName: existing.fullName,
-      avatarUrl: existing.avatarUrl,
+      id: existing.id as string,
+      email: existing.email as string,
+      fullName: (existing.full_name as string) || '學習者',
+      avatarUrl: (existing.avatar_url as string | null) ?? null,
       role: existing.role === 'admin' ? 'admin' : 'student',
-      createdAt: existing.createdAt.toISOString(),
+      createdAt: String(existing.created_at),
     };
   }
 
   const email = user.email || '';
-  const role = email && isAdminEmail(email) ? 'admin' : 'student';
   const fullName =
     (user.user_metadata?.full_name as string | undefined) ||
     (user.user_metadata?.name as string | undefined) ||
@@ -104,25 +84,27 @@ export async function getCurrentUser(): Promise<UserProfile | null> {
     '學習者';
   const avatarUrl = (user.user_metadata?.avatar_url as string | undefined) ?? null;
 
-  const [created] = await db
-    .insert(profiles)
-    .values({
+  const { data: created } = await supabase
+    .from('profiles')
+    .insert({
       id: user.id,
       email,
-      fullName,
-      avatarUrl,
-      role,
+      full_name: fullName,
+      avatar_url: avatarUrl,
+      role: 'student',
     })
-    .onConflictDoNothing()
-    .returning();
+    .select('id, email, full_name, avatar_url, role, created_at')
+    .maybeSingle();
 
   return {
-    id: created?.id ?? user.id,
-    email: created?.email ?? email,
-    fullName: created?.fullName ?? fullName,
-    avatarUrl: created?.avatarUrl ?? avatarUrl,
-    role: (created?.role as 'student' | 'admin') ?? role,
-    createdAt: (created?.createdAt ?? new Date()).toISOString(),
+    id: (created?.id as string) ?? user.id,
+    email: (created?.email as string) ?? email,
+    fullName: (created?.full_name as string) ?? fullName,
+    avatarUrl: (created?.avatar_url as string | null) ?? avatarUrl,
+    role: created?.role === 'admin' ? 'admin' : 'student',
+    createdAt: created?.created_at
+      ? String(created.created_at)
+      : new Date().toISOString(),
   };
 }
 

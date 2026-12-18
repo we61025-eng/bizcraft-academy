@@ -1,17 +1,7 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
-import { getDb, isDatabaseConfigured } from '@/db';
 import {
-  domains as domainsTable,
-  courses as coursesTable,
-  chapters as chaptersTable,
-  lessons as lessonsTable,
-  questions as questionsTable,
-  lessonProgress as lessonProgressTable,
-  bookmarks as bookmarksTable,
-  quizAttempts as quizAttemptsTable,
-  quizAttemptAnswers as quizAttemptAnswersTable,
-  mistakeBank as mistakeBankTable,
-} from '@/db/schema';
+  createSupabaseServerClient,
+  isSupabaseConfigured,
+} from './supabase/server';
 import { readDemoStore, persistDemoStore } from './demo-store';
 import type {
   Domain,
@@ -32,8 +22,94 @@ import type {
   QuestionOption,
 } from './types';
 
-function useDb(): boolean {
-  return isDatabaseConfigured();
+function useSupabase(): boolean {
+  return isSupabaseConfigured();
+}
+
+async function getSb() {
+  const sb = await createSupabaseServerClient();
+  if (!sb) throw new Error('Supabase client is not configured');
+  return sb;
+}
+
+// ============================================================================
+// ROW MAPPERS (snake_case DB rows -> camelCase app models)
+// ============================================================================
+
+function mapDomain(r: Record<string, unknown>): Domain {
+  return {
+    id: String(r.id),
+    slug: String(r.slug),
+    title: String(r.title),
+    description: String(r.description ?? ''),
+    icon: String(r.icon ?? 'Briefcase'),
+    accentColor: String(r.accent_color ?? 'indigo'),
+    sortOrder: Number(r.sort_order ?? 0),
+    isPublished: Boolean(r.is_published),
+    createdAt: String(r.created_at),
+  };
+}
+
+function mapCourse(r: Record<string, unknown>): Course {
+  return {
+    id: String(r.id),
+    domainId: String(r.domain_id),
+    slug: String(r.slug),
+    title: String(r.title),
+    subtitle: String(r.subtitle ?? ''),
+    description: String(r.description ?? ''),
+    level: (r.level === 'intermediate' ? 'intermediate' : 'beginner') as CourseLevel,
+    coverImageUrl: (r.cover_image_url as string | null) ?? null,
+    estimatedMinutes: Number(r.estimated_minutes ?? 30),
+    sortOrder: Number(r.sort_order ?? 0),
+    isPublished: Boolean(r.is_published),
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+function mapChapter(r: Record<string, unknown>): Chapter {
+  return {
+    id: String(r.id),
+    courseId: String(r.course_id),
+    title: String(r.title),
+    description: String(r.description ?? ''),
+    sortOrder: Number(r.sort_order ?? 0),
+  };
+}
+
+function mapLesson(r: Record<string, unknown>): Lesson {
+  return {
+    id: String(r.id),
+    chapterId: String(r.chapter_id),
+    slug: String(r.slug),
+    title: String(r.title),
+    contentMd: String(r.content_md ?? ''),
+    simulatorType: (r.simulator_type as SimulatorType) ?? 'none',
+    simulatorConfig: (r.simulator_config as Record<string, unknown> | null) ?? null,
+    estimatedMinutes: Number(r.estimated_minutes ?? 10),
+    sortOrder: Number(r.sort_order ?? 0),
+    isPublished: Boolean(r.is_published),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+function mapQuestion(r: Record<string, unknown>): Question {
+  return {
+    id: String(r.id),
+    lessonId: String(r.lesson_id),
+    type: r.type as QuestionType,
+    promptMd: String(r.prompt_md ?? ''),
+    options: (r.options as QuestionOption[] | null) ?? null,
+    correctAnswer: r.correct_answer as Question['correctAnswer'],
+    numericTolerance:
+      r.numeric_tolerance !== null && r.numeric_tolerance !== undefined
+        ? Number(r.numeric_tolerance)
+        : null,
+    numericUnit: (r.numeric_unit as string | null) ?? null,
+    explanationMd: String(r.explanation_md ?? ''),
+    sortOrder: Number(r.sort_order ?? 0),
+  };
 }
 
 // ============================================================================
@@ -41,33 +117,21 @@ function useDb(): boolean {
 // ============================================================================
 
 export async function getDomains(includeUnpublished = false): Promise<Domain[]> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     return store.domains
       .filter((d) => includeUnpublished || d.isPublished)
       .sort((a, b) => a.sortOrder - b.sortOrder);
   }
 
-  const db = getDb();
-  const rows = includeUnpublished
-    ? await db.select().from(domainsTable).orderBy(asc(domainsTable.sortOrder))
-    : await db
-        .select()
-        .from(domainsTable)
-        .where(eq(domainsTable.isPublished, true))
-        .orderBy(asc(domainsTable.sortOrder));
-
-  return rows.map((r) => ({
-    id: r.id,
-    slug: r.slug,
-    title: r.title,
-    description: r.description,
-    icon: r.icon,
-    accentColor: r.accentColor,
-    sortOrder: r.sortOrder,
-    isPublished: r.isPublished,
-    createdAt: r.createdAt.toISOString(),
-  }));
+  const sb = await getSb();
+  let q = sb.from('domains').select('*').order('sort_order', { ascending: true });
+  if (!includeUnpublished) {
+    q = q.eq('is_published', true);
+  }
+  const { data, error } = await q;
+  if (error) throw new Error(error.message);
+  return (data ?? []).map((r) => mapDomain(r as Record<string, unknown>));
 }
 
 export async function getCourses(options?: {
@@ -84,7 +148,7 @@ export async function getCourses(options?: {
   let allLessons: Lesson[];
   let allQuestions: Question[];
 
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     allDomains = store.domains;
     allCourses = store.courses;
@@ -92,38 +156,20 @@ export async function getCourses(options?: {
     allLessons = store.lessons;
     allQuestions = store.questions;
   } else {
-    const db = getDb();
-    const [dRows, cRows, chRows, lRows, qRows] = await Promise.all([
-      db.select().from(domainsTable).orderBy(asc(domainsTable.sortOrder)),
-      db.select().from(coursesTable).orderBy(asc(coursesTable.sortOrder)),
-      db.select().from(chaptersTable).orderBy(asc(chaptersTable.sortOrder)),
-      db.select().from(lessonsTable).orderBy(asc(lessonsTable.sortOrder)),
-      db.select().from(questionsTable).orderBy(asc(questionsTable.sortOrder)),
+    const sb = await getSb();
+    const [dRes, cRes, chRes, lRes, qRes] = await Promise.all([
+      sb.from('domains').select('*').order('sort_order', { ascending: true }),
+      sb.from('courses').select('*').order('sort_order', { ascending: true }),
+      sb.from('chapters').select('*').order('sort_order', { ascending: true }),
+      sb.from('lessons').select('*').order('sort_order', { ascending: true }),
+      sb.from('questions').select('*').order('sort_order', { ascending: true }),
     ]);
 
-    allDomains = dRows.map((r) => ({
-      ...r,
-      createdAt: r.createdAt.toISOString(),
-    }));
-    allCourses = cRows.map((r) => ({
-      ...r,
-      level: (r.level === 'intermediate' ? 'intermediate' : 'beginner') as CourseLevel,
-      createdAt: r.createdAt.toISOString(),
-      updatedAt: r.updatedAt.toISOString(),
-    }));
-    allChapters = chRows;
-    allLessons = lRows.map((r) => ({
-      ...r,
-      simulatorType: r.simulatorType as SimulatorType,
-      simulatorConfig: (r.simulatorConfig as Record<string, unknown> | null) ?? null,
-      updatedAt: r.updatedAt.toISOString(),
-    }));
-    allQuestions = qRows.map((r) => ({
-      ...r,
-      type: r.type as QuestionType,
-      options: (r.options as QuestionOption[] | null) ?? null,
-      correctAnswer: r.correctAnswer as Question['correctAnswer'],
-    }));
+    allDomains = (dRes.data ?? []).map((r) => mapDomain(r as Record<string, unknown>));
+    allCourses = (cRes.data ?? []).map((r) => mapCourse(r as Record<string, unknown>));
+    allChapters = (chRes.data ?? []).map((r) => mapChapter(r as Record<string, unknown>));
+    allLessons = (lRes.data ?? []).map((r) => mapLesson(r as Record<string, unknown>));
+    allQuestions = (qRes.data ?? []).map((r) => mapQuestion(r as Record<string, unknown>));
   }
 
   const domainMap = new Map(allDomains.map((d) => [d.id, d]));
@@ -187,7 +233,7 @@ export async function getCourseBySlug(
   let courseLessons: Lesson[];
   let courseQuestions: Question[];
 
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     course = store.courses.find(
       (c) => c.slug === slug && (includeUnpublished || c.isPublished)
@@ -204,69 +250,51 @@ export async function getCourseBySlug(
     const lIds = new Set(courseLessons.map((l) => l.id));
     courseQuestions = store.questions.filter((q) => lIds.has(q.lessonId));
   } else {
-    const db = getDb();
-    const [cRow] = await db
-      .select()
-      .from(coursesTable)
-      .where(eq(coursesTable.slug, slug))
-      .limit(1);
+    const sb = await getSb();
+    const { data: cRow } = await sb
+      .from('courses')
+      .select('*')
+      .eq('slug', slug)
+      .maybeSingle();
 
-    if (!cRow || (!includeUnpublished && !cRow.isPublished)) return null;
+    if (!cRow) return null;
+    course = mapCourse(cRow as Record<string, unknown>);
+    if (!includeUnpublished && !course.isPublished) return null;
 
-    course = {
-      ...cRow,
-      level: (cRow.level === 'intermediate' ? 'intermediate' : 'beginner') as CourseLevel,
-      createdAt: cRow.createdAt.toISOString(),
-      updatedAt: cRow.updatedAt.toISOString(),
-    };
+    const [{ data: dRow }, { data: chRows }] = await Promise.all([
+      sb.from('domains').select('*').eq('id', course.domainId).maybeSingle(),
+      sb
+        .from('chapters')
+        .select('*')
+        .eq('course_id', course.id)
+        .order('sort_order', { ascending: true }),
+    ]);
 
-    const [dRow] = await db
-      .select()
-      .from(domainsTable)
-      .where(eq(domainsTable.id, cRow.domainId))
-      .limit(1);
-    if (dRow) {
-      domain = { ...dRow, createdAt: dRow.createdAt.toISOString() };
-    }
-
-    courseChapters = await db
-      .select()
-      .from(chaptersTable)
-      .where(eq(chaptersTable.courseId, cRow.id))
-      .orderBy(asc(chaptersTable.sortOrder));
+    if (dRow) domain = mapDomain(dRow as Record<string, unknown>);
+    courseChapters = (chRows ?? []).map((r) => mapChapter(r as Record<string, unknown>));
 
     const chIds = courseChapters.map((ch) => ch.id);
     if (chIds.length > 0) {
-      const lRows = await db
-        .select()
-        .from(lessonsTable)
-        .where(inArray(lessonsTable.chapterId, chIds))
-        .orderBy(asc(lessonsTable.sortOrder));
-      courseLessons = lRows
-        .filter((l) => includeUnpublished || l.isPublished)
-        .map((r) => ({
-          ...r,
-          simulatorType: r.simulatorType as SimulatorType,
-          simulatorConfig: (r.simulatorConfig as Record<string, unknown> | null) ?? null,
-          updatedAt: r.updatedAt.toISOString(),
-        }));
+      const { data: lRows } = await sb
+        .from('lessons')
+        .select('*')
+        .in('chapter_id', chIds)
+        .order('sort_order', { ascending: true });
+      courseLessons = (lRows ?? [])
+        .map((r) => mapLesson(r as Record<string, unknown>))
+        .filter((l) => includeUnpublished || l.isPublished);
     } else {
       courseLessons = [];
     }
 
     const lIds = courseLessons.map((l) => l.id);
     if (lIds.length > 0) {
-      const qRows = await db
-        .select()
-        .from(questionsTable)
-        .where(inArray(questionsTable.lessonId, lIds))
-        .orderBy(asc(questionsTable.sortOrder));
-      courseQuestions = qRows.map((r) => ({
-        ...r,
-        type: r.type as QuestionType,
-        options: (r.options as QuestionOption[] | null) ?? null,
-        correctAnswer: r.correctAnswer as Question['correctAnswer'],
-      }));
+      const { data: qRows } = await sb
+        .from('questions')
+        .select('*')
+        .in('lesson_id', lIds)
+        .order('sort_order', { ascending: true });
+      courseQuestions = (qRows ?? []).map((r) => mapQuestion(r as Record<string, unknown>));
     } else {
       courseQuestions = [];
     }
@@ -288,59 +316,52 @@ export async function getCourseBySlug(
 }
 
 export async function getCourseById(id: string): Promise<CourseWithCurriculum | null> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     const course = store.courses.find((c) => c.id === id);
     if (!course) return null;
     return getCourseBySlug(course.slug, true);
   }
-  const db = getDb();
-  const [row] = await db.select().from(coursesTable).where(eq(coursesTable.id, id)).limit(1);
-  if (!row) return null;
-  return getCourseBySlug(row.slug, true);
+  const sb = await getSb();
+  const { data } = await sb
+    .from('courses')
+    .select('slug')
+    .eq('id', id)
+    .maybeSingle();
+  if (!data?.slug) return null;
+  return getCourseBySlug(String(data.slug), true);
 }
 
 export async function getQuestionsByLessonId(lessonId: string): Promise<Question[]> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     return store.questions
       .filter((q) => q.lessonId === lessonId)
       .sort((a, b) => a.sortOrder - b.sortOrder);
   }
 
-  const db = getDb();
-  const rows = await db
-    .select()
-    .from(questionsTable)
-    .where(eq(questionsTable.lessonId, lessonId))
-    .orderBy(asc(questionsTable.sortOrder));
+  const sb = await getSb();
+  const { data } = await sb
+    .from('questions')
+    .select('*')
+    .eq('lesson_id', lessonId)
+    .order('sort_order', { ascending: true });
 
-  return rows.map((r) => ({
-    ...r,
-    type: r.type as QuestionType,
-    options: (r.options as QuestionOption[] | null) ?? null,
-    correctAnswer: r.correctAnswer as Question['correctAnswer'],
-  }));
+  return (data ?? []).map((r) => mapQuestion(r as Record<string, unknown>));
 }
 
 export async function getLessonById(lessonId: string): Promise<Lesson | null> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     return store.lessons.find((l) => l.id === lessonId) ?? null;
   }
-  const db = getDb();
-  const [row] = await db
-    .select()
-    .from(lessonsTable)
-    .where(eq(lessonsTable.id, lessonId))
-    .limit(1);
-  if (!row) return null;
-  return {
-    ...row,
-    simulatorType: row.simulatorType as SimulatorType,
-    simulatorConfig: (row.simulatorConfig as Record<string, unknown> | null) ?? null,
-    updatedAt: row.updatedAt.toISOString(),
-  };
+  const sb = await getSb();
+  const { data } = await sb
+    .from('lessons')
+    .select('*')
+    .eq('id', lessonId)
+    .maybeSingle();
+  return data ? mapLesson(data as Record<string, unknown>) : null;
 }
 
 export async function getLessonDetail(courseSlug: string, lessonSlug: string) {
@@ -375,22 +396,22 @@ export async function getLessonDetail(courseSlug: string, lessonSlug: string) {
 // ============================================================================
 
 export async function getUserAllProgress(userId: string): Promise<LessonProgress[]> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     return store.lessonProgress.filter((p) => p.userId === userId);
   }
-  const db = getDb();
-  const rows = await db
-    .select()
-    .from(lessonProgressTable)
-    .where(eq(lessonProgressTable.userId, userId));
+  const sb = await getSb();
+  const { data } = await sb
+    .from('lesson_progress')
+    .select('*')
+    .eq('user_id', userId);
 
-  return rows.map((r) => ({
-    userId: r.userId,
-    lessonId: r.lessonId,
-    completed: r.completed,
-    completedAt: r.completedAt ? r.completedAt.toISOString() : null,
-    lastVisitedAt: r.lastVisitedAt.toISOString(),
+  return (data ?? []).map((r) => ({
+    userId: String(r.user_id),
+    lessonId: String(r.lesson_id),
+    completed: Boolean(r.completed),
+    completedAt: r.completed_at ? String(r.completed_at) : null,
+    lastVisitedAt: String(r.last_visited_at),
   }));
 }
 
@@ -399,16 +420,16 @@ export async function toggleLessonComplete(
   lessonId: string,
   completed: boolean
 ): Promise<LessonProgress> {
-  const now = new Date();
-  if (!useDb()) {
+  const nowIso = new Date().toISOString();
+  if (!useSupabase()) {
     const store = readDemoStore();
     const existing = store.lessonProgress.find(
       (p) => p.userId === userId && p.lessonId === lessonId
     );
     if (existing) {
       existing.completed = completed;
-      existing.completedAt = completed ? now.toISOString() : null;
-      existing.lastVisitedAt = now.toISOString();
+      existing.completedAt = completed ? nowIso : null;
+      existing.lastVisitedAt = nowIso;
       persistDemoStore(store);
       return existing;
     }
@@ -416,62 +437,55 @@ export async function toggleLessonComplete(
       userId,
       lessonId,
       completed,
-      completedAt: completed ? now.toISOString() : null,
-      lastVisitedAt: now.toISOString(),
+      completedAt: completed ? nowIso : null,
+      lastVisitedAt: nowIso,
     };
     store.lessonProgress.push(created);
     persistDemoStore(store);
     return created;
   }
 
-  const db = getDb();
-  await db
-    .insert(lessonProgressTable)
-    .values({
-      userId,
-      lessonId,
+  const sb = await getSb();
+  await sb.from('lesson_progress').upsert(
+    {
+      user_id: userId,
+      lesson_id: lessonId,
       completed,
-      completedAt: completed ? now : null,
-      lastVisitedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: [lessonProgressTable.userId, lessonProgressTable.lessonId],
-      set: {
-        completed,
-        completedAt: completed ? now : null,
-        lastVisitedAt: now,
-      },
-    });
+      completed_at: completed ? nowIso : null,
+      last_visited_at: nowIso,
+    },
+    { onConflict: 'user_id,lesson_id' }
+  );
 
   return {
     userId,
     lessonId,
     completed,
-    completedAt: completed ? now.toISOString() : null,
-    lastVisitedAt: now.toISOString(),
+    completedAt: completed ? nowIso : null,
+    lastVisitedAt: nowIso,
   };
 }
 
 export async function getUserBookmarks(userId: string): Promise<Bookmark[]> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     return store.bookmarks
       .filter((b) => b.userId === userId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
-  const db = getDb();
-  const rows = await db
-    .select()
-    .from(bookmarksTable)
-    .where(eq(bookmarksTable.userId, userId))
-    .orderBy(desc(bookmarksTable.createdAt));
+  const sb = await getSb();
+  const { data } = await sb
+    .from('bookmarks')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false });
 
-  return rows.map((r) => ({
-    id: r.id,
-    userId: r.userId,
-    courseId: r.courseId,
-    lessonId: r.lessonId,
-    createdAt: r.createdAt.toISOString(),
+  return (data ?? []).map((r) => ({
+    id: String(r.id),
+    userId: String(r.user_id),
+    courseId: (r.course_id as string | null) ?? null,
+    lessonId: (r.lesson_id as string | null) ?? null,
+    createdAt: String(r.created_at),
   }));
 }
 
@@ -482,7 +496,7 @@ export async function toggleBookmark(
   const courseId = target.courseId ?? null;
   const lessonId = target.lessonId ?? null;
 
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     const idx = store.bookmarks.findIndex(
       (b) =>
@@ -506,24 +520,27 @@ export async function toggleBookmark(
     return { bookmarked: true };
   }
 
-  const db = getDb();
-  const existing = await db
-    .select()
-    .from(bookmarksTable)
-    .where(eq(bookmarksTable.userId, userId));
+  const sb = await getSb();
+  const { data: existing } = await sb
+    .from('bookmarks')
+    .select('id, course_id, lesson_id')
+    .eq('user_id', userId);
 
-  const match = existing.find(
-    (b) => b.courseId === courseId && b.lessonId === lessonId
+  const match = (existing ?? []).find(
+    (b) =>
+      ((b.course_id as string | null) ?? null) === courseId &&
+      ((b.lesson_id as string | null) ?? null) === lessonId
   );
+
   if (match) {
-    await db.delete(bookmarksTable).where(eq(bookmarksTable.id, match.id));
+    await sb.from('bookmarks').delete().eq('id', match.id);
     return { bookmarked: false };
   }
 
-  await db.insert(bookmarksTable).values({
-    userId,
-    courseId,
-    lessonId,
+  await sb.from('bookmarks').insert({
+    user_id: userId,
+    course_id: courseId,
+    lesson_id: lessonId,
   });
   return { bookmarked: true };
 }
@@ -540,10 +557,10 @@ export async function saveQuizAttempt(params: {
     isCorrect: boolean;
   }>;
 }): Promise<QuizAttempt> {
-  const now = new Date();
-  const attemptId = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
 
-  if (!useDb()) {
+  if (!useSupabase()) {
+    const attemptId = crypto.randomUUID();
     const store = readDemoStore();
     const attempt: QuizAttempt = {
       id: attemptId,
@@ -552,7 +569,7 @@ export async function saveQuizAttempt(params: {
       score: params.score,
       correctCount: params.correctCount,
       totalCount: params.totalCount,
-      createdAt: now.toISOString(),
+      createdAt: nowIso,
     };
     store.quizAttempts.push(attempt);
 
@@ -565,7 +582,6 @@ export async function saveQuizAttempt(params: {
     }));
     store.quizAttemptAnswers.push(...savedAnswers);
 
-    // Update Mistake Bank for every incorrect answer
     for (const a of params.answers) {
       if (!a.isCorrect) {
         const existingMistake = store.mistakeBank.find(
@@ -573,7 +589,7 @@ export async function saveQuizAttempt(params: {
         );
         if (existingMistake) {
           existingMistake.wrongCount += 1;
-          existingMistake.lastWrongAt = now.toISOString();
+          existingMistake.lastWrongAt = nowIso;
           existingMistake.isMastered = false;
           existingMistake.masteredAt = null;
         } else {
@@ -583,7 +599,7 @@ export async function saveQuizAttempt(params: {
             questionId: a.questionId,
             lessonId: params.lessonId,
             wrongCount: 1,
-            lastWrongAt: now.toISOString(),
+            lastWrongAt: nowIso,
             isMastered: false,
             masteredAt: null,
           });
@@ -595,84 +611,87 @@ export async function saveQuizAttempt(params: {
     return { ...attempt, answers: savedAnswers };
   }
 
-  const db = getDb();
-  const [inserted] = await db
-    .insert(quizAttemptsTable)
-    .values({
-      userId: params.userId,
-      lessonId: params.lessonId,
+  const sb = await getSb();
+  const { data: inserted, error } = await sb
+    .from('quiz_attempts')
+    .insert({
+      user_id: params.userId,
+      lesson_id: params.lessonId,
       score: params.score,
-      correctCount: params.correctCount,
-      totalCount: params.totalCount,
+      correct_count: params.correctCount,
+      total_count: params.totalCount,
     })
-    .returning();
+    .select('*')
+    .single();
 
-  const savedAnswers =
-    params.answers.length > 0
-      ? await db
-          .insert(quizAttemptAnswersTable)
-          .values(
-            params.answers.map((a) => ({
-              attemptId: inserted.id,
-              questionId: a.questionId,
-              userAnswer: a.userAnswer,
-              isCorrect: a.isCorrect,
-            }))
-          )
-          .returning()
-      : [];
+  if (error || !inserted) {
+    throw new Error(error?.message || 'Failed to save quiz attempt');
+  }
+
+  let savedAnswers: QuizAttempt['answers'] = [];
+  if (params.answers.length > 0) {
+    const { data: ansRows } = await sb
+      .from('quiz_attempt_answers')
+      .insert(
+        params.answers.map((a) => ({
+          attempt_id: inserted.id,
+          question_id: a.questionId,
+          user_answer: a.userAnswer,
+          is_correct: a.isCorrect,
+        }))
+      )
+      .select('*');
+
+    savedAnswers = (ansRows ?? []).map((r) => ({
+      id: String(r.id),
+      attemptId: String(r.attempt_id),
+      questionId: String(r.question_id),
+      userAnswer: r.user_answer as string | string[] | boolean | number | null,
+      isCorrect: Boolean(r.is_correct),
+    }));
+  }
 
   for (const a of params.answers) {
     if (!a.isCorrect) {
-      const [existing] = await db
-        .select()
-        .from(mistakeBankTable)
-        .where(
-          and(
-            eq(mistakeBankTable.userId, params.userId),
-            eq(mistakeBankTable.questionId, a.questionId)
-          )
-        )
-        .limit(1);
+      const { data: existing } = await sb
+        .from('mistake_bank')
+        .select('id, wrong_count')
+        .eq('user_id', params.userId)
+        .eq('question_id', a.questionId)
+        .maybeSingle();
 
       if (existing) {
-        await db
-          .update(mistakeBankTable)
-          .set({
-            wrongCount: existing.wrongCount + 1,
-            lastWrongAt: now,
-            isMastered: false,
-            masteredAt: null,
+        await sb
+          .from('mistake_bank')
+          .update({
+            wrong_count: Number(existing.wrong_count) + 1,
+            last_wrong_at: nowIso,
+            is_mastered: false,
+            mastered_at: null,
           })
-          .where(eq(mistakeBankTable.id, existing.id));
+          .eq('id', existing.id);
       } else {
-        await db.insert(mistakeBankTable).values({
-          userId: params.userId,
-          questionId: a.questionId,
-          lessonId: params.lessonId,
-          wrongCount: 1,
-          lastWrongAt: now,
-          isMastered: false,
+        await sb.from('mistake_bank').insert({
+          user_id: params.userId,
+          question_id: a.questionId,
+          lesson_id: params.lessonId,
+          wrong_count: 1,
+          last_wrong_at: nowIso,
+          is_mastered: false,
         });
       }
     }
   }
 
   return {
-    id: inserted.id,
-    userId: inserted.userId,
-    lessonId: inserted.lessonId,
-    score: inserted.score,
-    correctCount: inserted.correctCount,
-    totalCount: inserted.totalCount,
-    createdAt: inserted.createdAt.toISOString(),
-    answers: savedAnswers.map((r) => ({
-      id: r.id,
-      attemptId: r.attemptId,
-      questionId: r.questionId,
-      userAnswer: r.userAnswer as string | string[] | boolean | number | null,
-      isCorrect: r.isCorrect,
-    })),
+    id: String(inserted.id),
+    userId: String(inserted.user_id),
+    lessonId: String(inserted.lesson_id),
+    score: Number(inserted.score),
+    correctCount: Number(inserted.correct_count),
+    totalCount: Number(inserted.total_count),
+    createdAt: String(inserted.created_at),
+    answers: savedAnswers,
   };
 }
 
@@ -680,7 +699,7 @@ export async function getQuizAttemptsForLesson(
   userId: string,
   lessonId: string
 ): Promise<QuizAttempt[]> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     return store.quizAttempts
       .filter((a) => a.userId === userId && a.lessonId === lessonId)
@@ -691,41 +710,37 @@ export async function getQuizAttemptsForLesson(
       }));
   }
 
-  const db = getDb();
-  const attempts = await db
-    .select()
-    .from(quizAttemptsTable)
-    .where(
-      and(
-        eq(quizAttemptsTable.userId, userId),
-        eq(quizAttemptsTable.lessonId, lessonId)
-      )
-    )
-    .orderBy(desc(quizAttemptsTable.createdAt));
+  const sb = await getSb();
+  const { data: attempts } = await sb
+    .from('quiz_attempts')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('lesson_id', lessonId)
+    .order('created_at', { ascending: false });
 
-  if (attempts.length === 0) return [];
-  const attemptIds = attempts.map((a) => a.id);
-  const allAns = await db
-    .select()
-    .from(quizAttemptAnswersTable)
-    .where(inArray(quizAttemptAnswersTable.attemptId, attemptIds));
+  if (!attempts || attempts.length === 0) return [];
+  const attemptIds = attempts.map((a) => String(a.id));
+  const { data: allAns } = await sb
+    .from('quiz_attempt_answers')
+    .select('*')
+    .in('attempt_id', attemptIds);
 
   return attempts.map((a) => ({
-    id: a.id,
-    userId: a.userId,
-    lessonId: a.lessonId,
-    score: a.score,
-    correctCount: a.correctCount,
-    totalCount: a.totalCount,
-    createdAt: a.createdAt.toISOString(),
-    answers: allAns
-      .filter((ans) => ans.attemptId === a.id)
+    id: String(a.id),
+    userId: String(a.user_id),
+    lessonId: String(a.lesson_id),
+    score: Number(a.score),
+    correctCount: Number(a.correct_count),
+    totalCount: Number(a.total_count),
+    createdAt: String(a.created_at),
+    answers: (allAns ?? [])
+      .filter((ans) => String(ans.attempt_id) === String(a.id))
       .map((ans) => ({
-        id: ans.id,
-        attemptId: ans.attemptId,
-        questionId: ans.questionId,
-        userAnswer: ans.userAnswer as string | string[] | boolean | number | null,
-        isCorrect: ans.isCorrect,
+        id: String(ans.id),
+        attemptId: String(ans.attempt_id),
+        questionId: String(ans.question_id),
+        userAnswer: ans.user_answer as string | string[] | boolean | number | null,
+        isCorrect: Boolean(ans.is_correct),
       })),
   }));
 }
@@ -738,7 +753,7 @@ export async function getUserQuizHistory(userId: string): Promise<EnrichedQuizAt
   let allLessons: Lesson[];
   let allChapters: Chapter[];
 
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     attempts = store.quizAttempts
       .filter((a) => a.userId === userId)
@@ -746,27 +761,27 @@ export async function getUserQuizHistory(userId: string): Promise<EnrichedQuizAt
     allLessons = store.lessons;
     allChapters = store.chapters;
   } else {
-    const db = getDb();
-    const [aRows, lRows, chRows] = await Promise.all([
-      db
-        .select()
-        .from(quizAttemptsTable)
-        .where(eq(quizAttemptsTable.userId, userId))
-        .orderBy(desc(quizAttemptsTable.createdAt)),
-      db.select().from(lessonsTable),
-      db.select().from(chaptersTable),
+    const sb = await getSb();
+    const [aRes, lRes, chRes] = await Promise.all([
+      sb
+        .from('quiz_attempts')
+        .select('*')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false }),
+      sb.from('lessons').select('*'),
+      sb.from('chapters').select('*'),
     ]);
-    attempts = aRows.map((r) => ({
-      ...r,
-      createdAt: r.createdAt.toISOString(),
+    attempts = (aRes.data ?? []).map((r) => ({
+      id: String(r.id),
+      userId: String(r.user_id),
+      lessonId: String(r.lesson_id),
+      score: Number(r.score),
+      correctCount: Number(r.correct_count),
+      totalCount: Number(r.total_count),
+      createdAt: String(r.created_at),
     }));
-    allLessons = lRows.map((r) => ({
-      ...r,
-      simulatorType: r.simulatorType as SimulatorType,
-      simulatorConfig: (r.simulatorConfig as Record<string, unknown> | null) ?? null,
-      updatedAt: r.updatedAt.toISOString(),
-    }));
-    allChapters = chRows;
+    allLessons = (lRes.data ?? []).map((r) => mapLesson(r as Record<string, unknown>));
+    allChapters = (chRes.data ?? []).map((r) => mapChapter(r as Record<string, unknown>));
   }
 
   const lessonMap = new Map(allLessons.map((l) => [l.id, l]));
@@ -808,7 +823,7 @@ export async function getUserMistakes(userId: string): Promise<EnrichedMistake[]
   let allLessons: Lesson[];
   let allChapters: Chapter[];
 
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     mistakes = store.mistakeBank
       .filter((m) => m.userId === userId)
@@ -817,35 +832,30 @@ export async function getUserMistakes(userId: string): Promise<EnrichedMistake[]
     allLessons = store.lessons;
     allChapters = store.chapters;
   } else {
-    const db = getDb();
-    const [mRows, qRows, lRows, chRows] = await Promise.all([
-      db
-        .select()
-        .from(mistakeBankTable)
-        .where(eq(mistakeBankTable.userId, userId))
-        .orderBy(desc(mistakeBankTable.lastWrongAt)),
-      db.select().from(questionsTable),
-      db.select().from(lessonsTable),
-      db.select().from(chaptersTable),
+    const sb = await getSb();
+    const [mRes, qRes, lRes, chRes] = await Promise.all([
+      sb
+        .from('mistake_bank')
+        .select('*')
+        .eq('user_id', userId)
+        .order('last_wrong_at', { ascending: false }),
+      sb.from('questions').select('*'),
+      sb.from('lessons').select('*'),
+      sb.from('chapters').select('*'),
     ]);
-    mistakes = mRows.map((r) => ({
-      ...r,
-      lastWrongAt: r.lastWrongAt.toISOString(),
-      masteredAt: r.masteredAt ? r.masteredAt.toISOString() : null,
+    mistakes = (mRes.data ?? []).map((r) => ({
+      id: String(r.id),
+      userId: String(r.user_id),
+      questionId: String(r.question_id),
+      lessonId: String(r.lesson_id),
+      wrongCount: Number(r.wrong_count),
+      lastWrongAt: String(r.last_wrong_at),
+      isMastered: Boolean(r.is_mastered),
+      masteredAt: r.mastered_at ? String(r.mastered_at) : null,
     }));
-    allQuestions = qRows.map((r) => ({
-      ...r,
-      type: r.type as QuestionType,
-      options: (r.options as QuestionOption[] | null) ?? null,
-      correctAnswer: r.correctAnswer as Question['correctAnswer'],
-    }));
-    allLessons = lRows.map((r) => ({
-      ...r,
-      simulatorType: r.simulatorType as SimulatorType,
-      simulatorConfig: (r.simulatorConfig as Record<string, unknown> | null) ?? null,
-      updatedAt: r.updatedAt.toISOString(),
-    }));
-    allChapters = chRows;
+    allQuestions = (qRes.data ?? []).map((r) => mapQuestion(r as Record<string, unknown>));
+    allLessons = (lRes.data ?? []).map((r) => mapLesson(r as Record<string, unknown>));
+    allChapters = (chRes.data ?? []).map((r) => mapChapter(r as Record<string, unknown>));
   }
 
   const questionMap = new Map(allQuestions.map((q) => [q.id, q]));
@@ -879,8 +889,8 @@ export async function updateMistakeStatus(
   questionId: string,
   isCorrect: boolean
 ): Promise<void> {
-  const now = new Date();
-  if (!useDb()) {
+  const nowIso = new Date().toISOString();
+  if (!useSupabase()) {
     const store = readDemoStore();
     const target = store.mistakeBank.find(
       (m) => m.userId === userId && m.questionId === questionId
@@ -888,10 +898,10 @@ export async function updateMistakeStatus(
     if (!target) return;
     if (isCorrect) {
       target.isMastered = true;
-      target.masteredAt = now.toISOString();
+      target.masteredAt = nowIso;
     } else {
       target.wrongCount += 1;
-      target.lastWrongAt = now.toISOString();
+      target.lastWrongAt = nowIso;
       target.isMastered = false;
       target.masteredAt = null;
     }
@@ -899,34 +909,31 @@ export async function updateMistakeStatus(
     return;
   }
 
-  const db = getDb();
-  const [existing] = await db
-    .select()
-    .from(mistakeBankTable)
-    .where(
-      and(
-        eq(mistakeBankTable.userId, userId),
-        eq(mistakeBankTable.questionId, questionId)
-      )
-    )
-    .limit(1);
+  const sb = await getSb();
+  const { data: existing } = await sb
+    .from('mistake_bank')
+    .select('id, wrong_count')
+    .eq('user_id', userId)
+    .eq('question_id', questionId)
+    .maybeSingle();
+
   if (!existing) return;
 
   if (isCorrect) {
-    await db
-      .update(mistakeBankTable)
-      .set({ isMastered: true, masteredAt: now })
-      .where(eq(mistakeBankTable.id, existing.id));
+    await sb
+      .from('mistake_bank')
+      .update({ is_mastered: true, mastered_at: nowIso })
+      .eq('id', existing.id);
   } else {
-    await db
-      .update(mistakeBankTable)
-      .set({
-        wrongCount: existing.wrongCount + 1,
-        lastWrongAt: now,
-        isMastered: false,
-        masteredAt: null,
+    await sb
+      .from('mistake_bank')
+      .update({
+        wrong_count: Number(existing.wrong_count) + 1,
+        last_wrong_at: nowIso,
+        is_mastered: false,
+        mastered_at: null,
       })
-      .where(eq(mistakeBankTable.id, existing.id));
+      .eq('id', existing.id);
   }
 }
 
@@ -944,7 +951,7 @@ export async function upsertDomain(input: {
   sortOrder: number;
   isPublished: boolean;
 }): Promise<Domain> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     if (input.id) {
       const existing = store.domains.find((d) => d.id === input.id);
@@ -970,41 +977,39 @@ export async function upsertDomain(input: {
     return created;
   }
 
-  const db = getDb();
+  const sb = await getSb();
+  const payload = {
+    slug: input.slug,
+    title: input.title,
+    description: input.description,
+    icon: input.icon,
+    accent_color: input.accentColor,
+    sort_order: input.sortOrder,
+    is_published: input.isPublished,
+  };
+
   if (input.id) {
-    const [updated] = await db
-      .update(domainsTable)
-      .set({
-        slug: input.slug,
-        title: input.title,
-        description: input.description,
-        icon: input.icon,
-        accentColor: input.accentColor,
-        sortOrder: input.sortOrder,
-        isPublished: input.isPublished,
-      })
-      .where(eq(domainsTable.id, input.id))
-      .returning();
-    return { ...updated, createdAt: updated.createdAt.toISOString() };
+    const { data, error } = await sb
+      .from('domains')
+      .update(payload)
+      .eq('id', input.id)
+      .select('*')
+      .single();
+    if (error || !data) throw new Error(error?.message || 'Update domain failed');
+    return mapDomain(data as Record<string, unknown>);
   }
 
-  const [created] = await db
-    .insert(domainsTable)
-    .values({
-      slug: input.slug,
-      title: input.title,
-      description: input.description,
-      icon: input.icon,
-      accentColor: input.accentColor,
-      sortOrder: input.sortOrder,
-      isPublished: input.isPublished,
-    })
-    .returning();
-  return { ...created, createdAt: created.createdAt.toISOString() };
+  const { data, error } = await sb
+    .from('domains')
+    .insert(payload)
+    .select('*')
+    .single();
+  if (error || !data) throw new Error(error?.message || 'Create domain failed');
+  return mapDomain(data as Record<string, unknown>);
 }
 
 export async function deleteDomain(id: string): Promise<void> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     const courseIds = new Set(
       store.courses.filter((c) => c.domainId === id).map((c) => c.id)
@@ -1023,8 +1028,9 @@ export async function deleteDomain(id: string): Promise<void> {
     persistDemoStore(store);
     return;
   }
-  const db = getDb();
-  await db.delete(domainsTable).where(eq(domainsTable.id, id));
+  const sb = await getSb();
+  const { error } = await sb.from('domains').delete().eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 export async function upsertCourse(input: {
@@ -1040,13 +1046,13 @@ export async function upsertCourse(input: {
   sortOrder: number;
   isPublished: boolean;
 }): Promise<Course> {
-  const now = new Date();
-  if (!useDb()) {
+  const nowIso = new Date().toISOString();
+  if (!useSupabase()) {
     const store = readDemoStore();
     if (input.id) {
       const existing = store.courses.find((c) => c.id === input.id);
       if (existing) {
-        Object.assign(existing, input, { updatedAt: now.toISOString() });
+        Object.assign(existing, input, { updatedAt: nowIso });
         persistDemoStore(store);
         return existing;
       }
@@ -1063,66 +1069,51 @@ export async function upsertCourse(input: {
       estimatedMinutes: input.estimatedMinutes,
       sortOrder: input.sortOrder,
       isPublished: input.isPublished,
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
     store.courses.push(created);
     persistDemoStore(store);
     return created;
   }
 
-  const db = getDb();
+  const sb = await getSb();
+  const payload = {
+    domain_id: input.domainId,
+    slug: input.slug,
+    title: input.title,
+    subtitle: input.subtitle,
+    description: input.description,
+    level: input.level,
+    cover_image_url: input.coverImageUrl,
+    estimated_minutes: input.estimatedMinutes,
+    sort_order: input.sortOrder,
+    is_published: input.isPublished,
+    updated_at: nowIso,
+  };
+
   if (input.id) {
-    const [updated] = await db
-      .update(coursesTable)
-      .set({
-        domainId: input.domainId,
-        slug: input.slug,
-        title: input.title,
-        subtitle: input.subtitle,
-        description: input.description,
-        level: input.level,
-        coverImageUrl: input.coverImageUrl,
-        estimatedMinutes: input.estimatedMinutes,
-        sortOrder: input.sortOrder,
-        isPublished: input.isPublished,
-        updatedAt: now,
-      })
-      .where(eq(coursesTable.id, input.id))
-      .returning();
-    return {
-      ...updated,
-      level: updated.level as CourseLevel,
-      createdAt: updated.createdAt.toISOString(),
-      updatedAt: updated.updatedAt.toISOString(),
-    };
+    const { data, error } = await sb
+      .from('courses')
+      .update(payload)
+      .eq('id', input.id)
+      .select('*')
+      .single();
+    if (error || !data) throw new Error(error?.message || 'Update course failed');
+    return mapCourse(data as Record<string, unknown>);
   }
 
-  const [created] = await db
-    .insert(coursesTable)
-    .values({
-      domainId: input.domainId,
-      slug: input.slug,
-      title: input.title,
-      subtitle: input.subtitle,
-      description: input.description,
-      level: input.level,
-      coverImageUrl: input.coverImageUrl,
-      estimatedMinutes: input.estimatedMinutes,
-      sortOrder: input.sortOrder,
-      isPublished: input.isPublished,
-    })
-    .returning();
-  return {
-    ...created,
-    level: created.level as CourseLevel,
-    createdAt: created.createdAt.toISOString(),
-    updatedAt: created.updatedAt.toISOString(),
-  };
+  const { data, error } = await sb
+    .from('courses')
+    .insert(payload)
+    .select('*')
+    .single();
+  if (error || !data) throw new Error(error?.message || 'Create course failed');
+  return mapCourse(data as Record<string, unknown>);
 }
 
 export async function deleteCourse(id: string): Promise<void> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     const chapterIds = new Set(
       store.chapters.filter((ch) => ch.courseId === id).map((ch) => ch.id)
@@ -1137,8 +1128,9 @@ export async function deleteCourse(id: string): Promise<void> {
     persistDemoStore(store);
     return;
   }
-  const db = getDb();
-  await db.delete(coursesTable).where(eq(coursesTable.id, id));
+  const sb = await getSb();
+  const { error } = await sb.from('courses').delete().eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 export async function upsertChapter(input: {
@@ -1148,7 +1140,7 @@ export async function upsertChapter(input: {
   description: string;
   sortOrder: number;
 }): Promise<Chapter> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     if (input.id) {
       const existing = store.chapters.find((ch) => ch.id === input.id);
@@ -1170,34 +1162,38 @@ export async function upsertChapter(input: {
     return created;
   }
 
-  const db = getDb();
+  const sb = await getSb();
   if (input.id) {
-    const [updated] = await db
-      .update(chaptersTable)
-      .set({
+    const { data, error } = await sb
+      .from('chapters')
+      .update({
         title: input.title,
         description: input.description,
-        sortOrder: input.sortOrder,
+        sort_order: input.sortOrder,
       })
-      .where(eq(chaptersTable.id, input.id))
-      .returning();
-    return updated;
+      .eq('id', input.id)
+      .select('*')
+      .single();
+    if (error || !data) throw new Error(error?.message || 'Update chapter failed');
+    return mapChapter(data as Record<string, unknown>);
   }
 
-  const [created] = await db
-    .insert(chaptersTable)
-    .values({
-      courseId: input.courseId,
+  const { data, error } = await sb
+    .from('chapters')
+    .insert({
+      course_id: input.courseId,
       title: input.title,
       description: input.description,
-      sortOrder: input.sortOrder,
+      sort_order: input.sortOrder,
     })
-    .returning();
-  return created;
+    .select('*')
+    .single();
+  if (error || !data) throw new Error(error?.message || 'Create chapter failed');
+  return mapChapter(data as Record<string, unknown>);
 }
 
 export async function deleteChapter(id: string): Promise<void> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     const lessonIds = new Set(
       store.lessons.filter((l) => l.chapterId === id).map((l) => l.id)
@@ -1208,8 +1204,9 @@ export async function deleteChapter(id: string): Promise<void> {
     persistDemoStore(store);
     return;
   }
-  const db = getDb();
-  await db.delete(chaptersTable).where(eq(chaptersTable.id, id));
+  const sb = await getSb();
+  const { error } = await sb.from('chapters').delete().eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 export async function upsertLesson(input: {
@@ -1224,13 +1221,13 @@ export async function upsertLesson(input: {
   sortOrder: number;
   isPublished: boolean;
 }): Promise<Lesson> {
-  const now = new Date();
-  if (!useDb()) {
+  const nowIso = new Date().toISOString();
+  if (!useSupabase()) {
     const store = readDemoStore();
     if (input.id) {
       const existing = store.lessons.find((l) => l.id === input.id);
       if (existing) {
-        Object.assign(existing, input, { updatedAt: now.toISOString() });
+        Object.assign(existing, input, { updatedAt: nowIso });
         persistDemoStore(store);
         return existing;
       }
@@ -1246,71 +1243,58 @@ export async function upsertLesson(input: {
       estimatedMinutes: input.estimatedMinutes,
       sortOrder: input.sortOrder,
       isPublished: input.isPublished,
-      updatedAt: now.toISOString(),
+      updatedAt: nowIso,
     };
     store.lessons.push(created);
     persistDemoStore(store);
     return created;
   }
 
-  const db = getDb();
+  const sb = await getSb();
+  const payload = {
+    chapter_id: input.chapterId,
+    slug: input.slug,
+    title: input.title,
+    content_md: input.contentMd,
+    simulator_type: input.simulatorType,
+    simulator_config: input.simulatorConfig,
+    estimated_minutes: input.estimatedMinutes,
+    sort_order: input.sortOrder,
+    is_published: input.isPublished,
+    updated_at: nowIso,
+  };
+
   if (input.id) {
-    const [updated] = await db
-      .update(lessonsTable)
-      .set({
-        chapterId: input.chapterId,
-        slug: input.slug,
-        title: input.title,
-        contentMd: input.contentMd,
-        simulatorType: input.simulatorType,
-        simulatorConfig: input.simulatorConfig,
-        estimatedMinutes: input.estimatedMinutes,
-        sortOrder: input.sortOrder,
-        isPublished: input.isPublished,
-        updatedAt: now,
-      })
-      .where(eq(lessonsTable.id, input.id))
-      .returning();
-    return {
-      ...updated,
-      simulatorType: updated.simulatorType as SimulatorType,
-      simulatorConfig: (updated.simulatorConfig as Record<string, unknown> | null) ?? null,
-      updatedAt: updated.updatedAt.toISOString(),
-    };
+    const { data, error } = await sb
+      .from('lessons')
+      .update(payload)
+      .eq('id', input.id)
+      .select('*')
+      .single();
+    if (error || !data) throw new Error(error?.message || 'Update lesson failed');
+    return mapLesson(data as Record<string, unknown>);
   }
 
-  const [created] = await db
-    .insert(lessonsTable)
-    .values({
-      chapterId: input.chapterId,
-      slug: input.slug,
-      title: input.title,
-      contentMd: input.contentMd,
-      simulatorType: input.simulatorType,
-      simulatorConfig: input.simulatorConfig,
-      estimatedMinutes: input.estimatedMinutes,
-      sortOrder: input.sortOrder,
-      isPublished: input.isPublished,
-    })
-    .returning();
-  return {
-    ...created,
-    simulatorType: created.simulatorType as SimulatorType,
-    simulatorConfig: (created.simulatorConfig as Record<string, unknown> | null) ?? null,
-    updatedAt: created.updatedAt.toISOString(),
-  };
+  const { data, error } = await sb
+    .from('lessons')
+    .insert(payload)
+    .select('*')
+    .single();
+  if (error || !data) throw new Error(error?.message || 'Create lesson failed');
+  return mapLesson(data as Record<string, unknown>);
 }
 
 export async function deleteLesson(id: string): Promise<void> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     store.lessons = store.lessons.filter((l) => l.id !== id);
     store.questions = store.questions.filter((q) => q.lessonId !== id);
     persistDemoStore(store);
     return;
   }
-  const db = getDb();
-  await db.delete(lessonsTable).where(eq(lessonsTable.id, id));
+  const sb = await getSb();
+  const { error } = await sb.from('lessons').delete().eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 export async function upsertQuestion(input: {
@@ -1325,7 +1309,7 @@ export async function upsertQuestion(input: {
   explanationMd: string;
   sortOrder: number;
 }): Promise<Question> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     if (input.id) {
       const existing = store.questions.find((q) => q.id === input.id);
@@ -1352,61 +1336,49 @@ export async function upsertQuestion(input: {
     return created;
   }
 
-  const db = getDb();
+  const sb = await getSb();
+  const payload = {
+    lesson_id: input.lessonId,
+    type: input.type,
+    prompt_md: input.promptMd,
+    options: input.options,
+    correct_answer: input.correctAnswer,
+    numeric_tolerance: input.numericTolerance,
+    numeric_unit: input.numericUnit,
+    explanation_md: input.explanationMd,
+    sort_order: input.sortOrder,
+  };
+
   if (input.id) {
-    const [updated] = await db
-      .update(questionsTable)
-      .set({
-        type: input.type,
-        promptMd: input.promptMd,
-        options: input.options,
-        correctAnswer: input.correctAnswer,
-        numericTolerance: input.numericTolerance,
-        numericUnit: input.numericUnit,
-        explanationMd: input.explanationMd,
-        sortOrder: input.sortOrder,
-      })
-      .where(eq(questionsTable.id, input.id))
-      .returning();
-    return {
-      ...updated,
-      type: updated.type as QuestionType,
-      options: (updated.options as QuestionOption[] | null) ?? null,
-      correctAnswer: updated.correctAnswer as Question['correctAnswer'],
-    };
+    const { data, error } = await sb
+      .from('questions')
+      .update(payload)
+      .eq('id', input.id)
+      .select('*')
+      .single();
+    if (error || !data) throw new Error(error?.message || 'Update question failed');
+    return mapQuestion(data as Record<string, unknown>);
   }
 
-  const [created] = await db
-    .insert(questionsTable)
-    .values({
-      lessonId: input.lessonId,
-      type: input.type,
-      promptMd: input.promptMd,
-      options: input.options,
-      correctAnswer: input.correctAnswer,
-      numericTolerance: input.numericTolerance,
-      numericUnit: input.numericUnit,
-      explanationMd: input.explanationMd,
-      sortOrder: input.sortOrder,
-    })
-    .returning();
-  return {
-    ...created,
-    type: created.type as QuestionType,
-    options: (created.options as QuestionOption[] | null) ?? null,
-    correctAnswer: created.correctAnswer as Question['correctAnswer'],
-  };
+  const { data, error } = await sb
+    .from('questions')
+    .insert(payload)
+    .select('*')
+    .single();
+  if (error || !data) throw new Error(error?.message || 'Create question failed');
+  return mapQuestion(data as Record<string, unknown>);
 }
 
 export async function deleteQuestion(id: string): Promise<void> {
-  if (!useDb()) {
+  if (!useSupabase()) {
     const store = readDemoStore();
     store.questions = store.questions.filter((q) => q.id !== id);
     persistDemoStore(store);
     return;
   }
-  const db = getDb();
-  await db.delete(questionsTable).where(eq(questionsTable.id, id));
+  const sb = await getSb();
+  const { error } = await sb.from('questions').delete().eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 export async function getAdminOverview() {
